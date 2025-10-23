@@ -222,11 +222,10 @@ class AttenEEGNet(nn.Module):
 
 
 class EEGNet(nn.Module):
-    def __init__(self, F1=8, F2=16, D=2, K1=64, K2=16, n_timesteps=1000, n_electrodes=127, n_classes=50, dropout=0.5):
+    def __init__(self, F1=8, F2=16, D=2, K1=64, K2=16, n_timesteps=500, n_electrodes=126, n_classes=50, dropout=0.5):
         super().__init__()
 
-        self.zoe1 = nn.ZeroPad2d((K1 // 2, K1 // 2 - 1, 0, 0))
-        self.conv1 = nn.Conv2d(1, F1, (1, K1), bias=False)
+        self.conv1 = nn.Conv2d(1, F1, (1, K1), padding=(0, K1 // 2), bias=False)
         self.bn1 = nn.BatchNorm2d(F1)
 
         self.conv2 = Conv2dWithConstraint(F1, F1 * D, (n_electrodes, 1), bias=False, groups=F1)
@@ -237,8 +236,7 @@ class EEGNet(nn.Module):
         self.pool1 = nn.AvgPool2d((1, 4))
         self.dropout1 = nn.Dropout(dropout)
 
-        self.zoe3 = nn.ZeroPad2d((K2 // 2, K2 // 2 - 1, 0, 0))
-        self.conv3 = nn.Conv2d(F1 * D, F1 * D, (1, K2), bias=False, groups=F1 * D)
+        self.conv3 = nn.Conv2d(F1 * D, F1 * D, (1, K2), bias=False, groups=F1 * D, padding=(0, K2 // 2))
         self.conv4 = nn.Conv2d(F1 * D, F2, 1, bias=False)
         self.bn3 = nn.BatchNorm2d(F2)
 
@@ -252,7 +250,6 @@ class EEGNet(nn.Module):
         self.fc = nn.Linear(F2 * (n_timesteps // 32), n_classes)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.zoe1(x)
         x = self.conv1(x)
         x = self.bn1(x)
 
@@ -262,7 +259,7 @@ class EEGNet(nn.Module):
 
         x = self.pool1(x)
         x = self.dropout1(x)
-        x = self.zoe3(x)
+
         x = self.conv3(x)
         x = self.conv4(x)
         x = self.bn3(x)
@@ -273,8 +270,8 @@ class EEGNet(nn.Module):
 
         x = self.flatten(x)
         x = self.fc(x)
-        return x
 
+        return x
 class EEGNetTimeWeight(nn.Module):
     def __init__(self, F1=8, F2=16, D=2, K1=64, K2=16, n_timesteps=1000, n_electrodes=127, n_classes=50, dropout=0.5):
         super().__init__()
@@ -666,11 +663,49 @@ class classifier_CNN(nn.Module):
         return x
 
 
+class classifier_EEGNet(nn.Module):
+    def __init__(self, spatial=126, temporal=500):
+        super(classifier_EEGNet, self).__init__()
+        # possible spatial [128, 96, 64, 32, 16, 8]
+        # possible temporal [1024, 512, 440, 256, 200, 128, 100, 50]
+        F1 = 8
+        F2 = 16
+        D = 2
+        first_kernel = 64
+        first_padding = first_kernel // 2
+        self.network = nn.Sequential(
+            nn.ZeroPad2d((first_padding, first_padding - 1, 0, 0)),
+            nn.Conv2d(in_channels=1, out_channels=F1, kernel_size=(1, first_kernel)),
+            nn.BatchNorm2d(F1),
+            nn.Conv2d(
+                in_channels=F1, out_channels=F1, kernel_size=(spatial, 1), groups=F1
+            ),
+            nn.Conv2d(in_channels=F1, out_channels=D * F1, kernel_size=1),
+            nn.BatchNorm2d(D * F1),
+            nn.ELU(),
+            nn.AvgPool2d(kernel_size=(1, 4)),
+            nn.Dropout(),
+            nn.ZeroPad2d((8, 7, 0, 0)),
+            nn.Conv2d(
+                in_channels=D * F1, out_channels=D * F1, kernel_size=(1, 16), groups=F1
+            ),
+            nn.Conv2d(in_channels=D * F1, out_channels=F2, kernel_size=1),
+            nn.BatchNorm2d(F2),
+            nn.ELU(),
+            nn.AvgPool2d(kernel_size=(1, 8)),
+            nn.Dropout(),
+        )
+        self.fc = nn.Linear(F2 * (temporal // 32), 40)
+
+    def forward(self, x):
+        x = self.network(x)
+        x = x.view(x.size()[0], -1)
+        return self.fc(x)
 
 
 if __name__ == '__main__':
-    model = EEGNet()
-    x = torch.zeros(64,1,127,100)
+    model = classifier_EEGNet()
+    x = torch.zeros(64, 1, 126, 100)
     y = model(x)
     print(y.shape)
 

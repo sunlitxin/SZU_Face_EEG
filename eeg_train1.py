@@ -340,10 +340,11 @@ def main():
     base_path0 = '/data0/xinyang/SZU_Face_EEG/'
     datadirname = 'New_FaceEEG_merge_max_no_normal'
     # base_path = '/data0/xinyang/SZU_Face_EEG/FaceEEG/'
-
     # base_path = '/data0/xinyang/SZU_Face_EEG/new_eeg_xy'
 
-    base_path = '/data0/xinyang/SZU_Face_EEG/FaceEEG2025_export'
+    # base_path = '/data0/xinyang/SZU_Face_EEG/FaceEEG2025_export'
+    #base_path = '/data0/xinyang/SZU_Face_EEG/FaceEEG2025_V2_export'
+    base_path = '/data0/xinyang/SZU_Face_EEG/FaceEEG2025_V2_export_small'
 
     # base_path = os.path.join(base_path0, datadirname)
     # base_path = '/data0/xinyang/SZU_Face_EEG/small_new'
@@ -431,6 +432,7 @@ def main():
 
         # 将模型移动到 GPU 上
         model = model.to(device)
+        loss_name == 'CELoss'
         if loss_name == 'ArcFace':
             margin_loss = ArcFace(
                 margin=0.0
@@ -451,7 +453,7 @@ def main():
         else:
             raise ValueError(f"Unknown loss: {loss_name}")
         criterion = nn.CrossEntropyLoss()
-        optimizer = optim.Adam(model.parameters(), lr=0.00005)
+        optimizer = optim.Adam(model.parameters(), lr=0.0001)
         # optimizer = optim.AdamW(model.parameters(), lr=0.0002)
 
         train_dataset = TensorDataset(all_eeg_data[train_idx], all_labels[train_idx])

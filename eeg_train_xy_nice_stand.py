@@ -22,7 +22,7 @@ from torch import Tensor
 
 from torch.autograd import Variable
 from einops.layers.torch import Rearrange
-
+from collections import defaultdict
 
 # 固定所有随机种子
 def set_seed(seed):
@@ -46,7 +46,7 @@ model_idx = 'test0'
 
 parser = argparse.ArgumentParser(description='Experiment Stimuli Recognition test with CLIP encoder')
 parser.add_argument('--dnn', default='clip', type=str)
-parser.add_argument('--epoch', default='80', type=int)
+parser.add_argument('--epoch', default='200', type=int)
 parser.add_argument('--num_sub', default=1, type=int,
                     help='number of subjects used in the experiments. ')
 parser.add_argument('-batch_size', '--batch-size', default=1000, type=int,
@@ -68,23 +68,30 @@ def weights_init_normal(m):
         init.normal_(m.weight.data, 1.0, 0.02)
         init.constant_(m.bias.data, 0.0)
 
-
+#=====================可以多时间自适应100,200,300=================
 class PatchEmbedding(nn.Module):
-    def __init__(self, emb_size=128):
+    def __init__(self, nc=126):
         super().__init__()
         self.tsconv = nn.Sequential(
-            nn.Conv2d(1, 64, (1, 25), stride=(1, 2)),   # [N,64,126,238]
-            nn.BatchNorm2d(64),
+            nn.Conv2d(1, 16, (1, 25), stride=(1, 1), padding=(0, 12)),   # -> (N, 16, 126, T)
+            nn.AvgPool2d((1, 5), stride=(1, 5)),                         # -> (N, 16, 126, T//5)
+            nn.BatchNorm2d(16),
             nn.ELU(),
-            nn.Conv2d(64, 64, (5, 1), stride=(2, 1)),   # [N,64,61,238]
-            nn.BatchNorm2d(64),
+            nn.Conv2d(16, 32, (nc, 1), stride=(1, 1)),                   # -> (N, 32, 1, T//5)
+            nn.BatchNorm2d(32),
             nn.ELU(),
-            nn.AvgPool2d((2, 5)),                      # [N,64,30,46]
             nn.Dropout(0.5),
         )
+
         self.projection = nn.Sequential(
-            nn.Conv2d(64, emb_size, kernel_size=1),
-            Rearrange('b e h w -> b (h w) e'),
+            nn.Conv2d(32, 64, (1, 5), stride=(1, 2), padding=(0, 2)),    # -> (N, 64, 1, T1)
+            nn.ELU(),
+            nn.Conv2d(64, 128, (1, 5), stride=(1, 2), padding=(0, 2)),   # -> (N, 128, 1, T2)
+            nn.ELU(),
+            nn.Conv2d(128, 512, (1, 3), stride=(1, 1), padding=(0, 1)),  # -> (N, 512, 1, T3)
+            nn.ELU(),
+            nn.AdaptiveAvgPool2d((1, 1)),                                # -> (N, 512, 1, 1)
+            Rearrange('b c h w -> b (c h w)'),                           # -> (N, 512)
         )
 
     def forward(self, x):
@@ -126,37 +133,24 @@ class FlattenHead(nn.Sequential):
 
 
 class Enc_eeg(nn.Sequential):
-    def __init__(self, emb_size=128):
+    def __init__(self, emb_size=126):
         super().__init__(
             PatchEmbedding(emb_size),
             FlattenHead()
         )
 
 
-class Proj_eeg(nn.Module):
-    def __init__(self, input_dim=None, proj_dim=512, drop_proj=0.5):
-        super().__init__()
-        self.input_dim = input_dim
-        self.proj_dim = proj_dim
-        self.drop_proj = drop_proj
-
-        # 占位，稍后在 forward 中动态创建
-        self.net = None
-
-    def forward(self, x):
-        if self.net is None:
-            # 第一次调用时初始化网络
-            self.input_dim = x.shape[1]
-            self.net = nn.Sequential(
-                nn.Linear(self.input_dim, self.proj_dim),
-                ResidualAdd(nn.Sequential(
-                    nn.GELU(),
-                    nn.Linear(self.proj_dim, self.proj_dim),
-                    nn.Dropout(self.drop_proj),
-                )),
-                nn.LayerNorm(self.proj_dim)
-            ).to(x.device)
-        return self.net(x)
+class Proj_eeg(nn.Sequential):
+    def __init__(self, embedding_dim=512, proj_dim=512, drop_proj=0.5):
+        super().__init__(
+            nn.Linear(embedding_dim, proj_dim),
+            ResidualAdd(nn.Sequential(
+                nn.GELU(),
+                nn.Linear(proj_dim, proj_dim),
+                nn.Dropout(drop_proj),
+            )),
+            nn.LayerNorm(proj_dim),
+        )
 
 
 
@@ -185,13 +179,14 @@ class IE():
         self.batch_size_test = 400
         self.batch_size_img = 500
         self.n_epochs = args.epoch
+        self.time_len = 100
 
         self.lambda_cen = 0.003
         self.alpha = 0.5
 
         self.proj_dim = 256
 
-        self.lr = 0.002
+        self.lr = 0.0001
         self.b1 = 0.5
         self.b2 = 0.999
         self.nSub = nsub
@@ -221,22 +216,39 @@ class IE():
         self.centers = {}
         print('initial define done.')
 
-    def get_eeg_data(self):
+    def zscore(self, data, axis=-1):
+        return (data - data.mean(axis=axis, keepdims=True)) / (data.std(axis=axis, keepdims=True) + 1e-6)
+
+    def zscore_torch_gpu(self, data, axis=-1):
+        mean = data.mean(dim=axis, keepdim=True)
+        std = data.std(dim=axis, keepdim=True)
+        return (data - mean) / (std + 1e-6)
+    def get_eeg_data(self, time_len):
         train_data = []
         train_label = []
         test_data = []
         test_label = np.arange(40)
 
         train_data = np.load('/data0/xinyang/train_arcface/processed_data/SZU_FACE_EEG_2025/all_eeg/all_face_eeg.npz')
-        train_data = train_data['eeg_data']
-        # train_data = np.mean(train_data, axis=1)
-        # train_data = np.expand_dims(train_data, axis=1)
+        # train_data = np.load('/data0/xinyang/train_arcface/processed_data/SZU_FACE_EEG_2025/all_eeg/all_face_eeg_shuffled.npz')
+        # train_data = np.load('/data0/xinyang/train_arcface/processed_data/SZU_FACE_EEG_2025/raw_eeg/origin_eeg.npz')
 
-        # test_data = np.load(self.eeg_data_path + '/sub-' + format(self.nSub, '02') + '/preprocessed_eeg_test.npy',
-        #                     allow_pickle=True).item()
-        # test_data = test_data['preprocessed_eeg_data']
-        # test_data = np.mean(test_data, axis=1)
-        # test_data = np.expand_dims(test_data, axis=1)
+        train_data = train_data['eeg_data'][..., :time_len]  # 截取最后一维前100个时间点
+        # eeg_tensor = torch.tensor(train_data).cuda()
+        # # 按每10个样本一组重塑形状，确保N是10的倍数
+        # N = eeg_tensor.shape[0]
+        # assert N % 10 == 0, "样本数量必须是10的倍数"
+        # eeg_tensor = eeg_tensor.view(N // 10, 10, 1, 126, time_len)  # [N//10, 10, 1, 126, 100]
+        #
+        # # 取均值（或最大值）合并每组
+        # # 合并方法1：取均值
+        # # merged = eeg_tensor.mean(dim=1)  # shape: [N//10, 1, 126, 100]
+        #
+        # # 合并方法2：取最大值（可替代上面一行）
+        # merged, _ = eeg_tensor.max(dim=1)
+        # eeg_zscored = self.zscore_torch_gpu(merged, axis=-1)
+
+        # train_data = train_data.cpu().numpy()
 
         return train_data, test_label
 
@@ -254,24 +266,177 @@ class IE():
 
     def get_image_data(self):
         train_img_feature_path = '/data0/xinyang/train_arcface/processed_data/SZU_FACE_EEG_2025/all_img_future/clip_features_faces_new.pt'
+        # train_img_feature_path = '/data0/xinyang/train_arcface/processed_data/SZU_FACE_EEG_2025/all_img_future/arcface_futures_faces.npz'
         test_img_feature = []
 
         # 判断文件扩展名
         if train_img_feature_path.endswith('.pt'):
             data = torch.load(train_img_feature_path)
             train_img_feature = data['features']
+            train_img_labels = data['labels']
             train_img_feature = train_img_feature.numpy() if isinstance(train_img_feature,
                                                                         torch.Tensor) else train_img_feature
         elif train_img_feature_path.endswith('.npz'):
             data = np.load(train_img_feature_path)
             train_img_feature = data['features']
+            train_img_labels = data['labels']
+            train_img_feature = train_img_feature.numpy() if isinstance(train_img_feature,
+                                                                        torch.Tensor) else train_img_feature
         else:
             raise ValueError(f"不支持的文件格式: {train_img_feature_path}")
+        #
+        # # 去除多余维度（如果有）
+        # train_img_feature = np.squeeze(train_img_feature)
+        #
+        # #===============img10选1或者取平均、最大================
+        # N = train_img_feature.shape[0]
+        # # assert train_img_feature.shape[0] == N, "图像数量应与 EEG 样本数量一致"
+        #
+        # # === 图像特征：每10个选一个（随机） ===
+        # img_features_grouped = train_img_feature.reshape(N // 10, 10, -1)  # shape: [N//10, 10, feature_dim]
+        #
+        # # 方法1：随机选一个
+        # indices = np.random.randint(0, 10, size=(N // 10,))
+        # img_final = np.stack([img_features_grouped[i, idx] for i, idx in enumerate(indices)])
+        #
+        # # 方法2：可替换为平均或最大
+        # # img_final = img_features_grouped.mean(axis=1)
+        # # img_final = img_features_grouped.max(axis=1)
 
-        # 去除多余维度（如果有）
-        train_img_feature = np.squeeze(train_img_feature)
+        return train_img_feature, train_img_labels
 
-        return train_img_feature, test_img_feature
+    def super_trial_augmentation(self, eeg_data, img_features, labels, group_size=50, seed=42):
+        """
+        实现 Super-trial 增强：将同一类别下的 group_size 个 EEG 融合后，分别加回每个原始 EEG 上。
+
+        Args:
+            eeg_data: np.array, shape [N, C, H, W] 例如 [N, 1, 126, 100]
+            img_features: np.array, shape [N, feature_dim]
+            labels: np.array, shape [N]
+            group_size: int, number of trials per super-trial group
+            seed: int, random seed
+
+        Returns:
+            augmented_eeg_array: np.array, shape [M, C, H, W]
+            augmented_img_array: np.array, shape [M, feature_dim]
+        """
+        np.random.seed(seed)
+        labels = np.array(labels)
+        # 打散
+        perm = np.random.permutation(len(labels))
+        eeg_data = eeg_data[perm]
+        img_features = img_features[perm]
+        labels = labels[perm]
+
+        class_to_indices = defaultdict(list)
+        for idx, label in enumerate(labels):
+            class_to_indices[label].append(idx)
+
+        augmented_eeg_list = []
+        augmented_img_list = []
+
+        for cls, indices in class_to_indices.items():
+            indices = np.array(indices)
+            if len(indices) < group_size:
+                continue
+
+            np.random.shuffle(indices)
+            num_groups = len(indices) // group_size
+
+            for i in range(num_groups):
+                group_idxs = indices[i * group_size: (i + 1) * group_size]
+                eeg_group = eeg_data[group_idxs]  # [group_size, C, H, W]
+                img_group = img_features[group_idxs]  # [group_size, feature_dim]
+
+                eeg_tensor = torch.tensor(eeg_group).float()  # 不用放GPU，只融合处理
+                super_trial = eeg_tensor.sum(dim=0)  # [C, H, W]
+
+                # z-score 归一化 super-trial
+                mean = super_trial.mean(dim=-1, keepdim=True)
+                std = super_trial.std(dim=-1, keepdim=True) + 1e-6
+                super_trial = (super_trial - mean) / std  # [C, H, W]
+
+                # 叠加到每一个原始样本上
+                for j, eeg_sample in enumerate(eeg_tensor):
+                    augmented = eeg_sample + super_trial  # [C, H, W]
+                    augmented_eeg_list.append(augmented.numpy())
+                    augmented_img_list.append(img_group[j])  # 保持图像不变
+
+        # 返回增强后的 EEG 和图像
+        augmented_eeg_array = np.stack(augmented_eeg_list)  # [M, C, H, W]
+        augmented_img_array = np.stack(augmented_img_list)  # [M, feature_dim]
+
+        return augmented_eeg_array, augmented_img_array
+
+    def fuse_by_class_random_sampling(self, eeg_data, img_features, labels, group_size=10, mode='mean'):
+        from collections import defaultdict
+        import numpy as np
+        import torch
+        labels = np.array(labels)
+        # 打散
+        perm = np.random.permutation(len(labels))
+        eeg_data = eeg_data[perm]
+        img_features = img_features[perm]
+        labels = labels[perm]
+
+        class_to_indices = defaultdict(list)
+        for idx, label in enumerate(labels):
+            class_to_indices[label].append(idx)
+
+        fused_eeg_list = []
+        fused_img_list = []
+
+        for cls, indices in class_to_indices.items():
+            indices = np.array(indices)
+            if len(indices) < group_size:
+                print(f"[Skip] Class {cls} only has {len(indices)} samples, less than group_size={group_size}")
+                continue
+
+            np.random.shuffle(indices)
+            num_groups = len(indices) // group_size
+
+            print(f"[Info] Class {cls}: {len(indices)} samples, forming {num_groups} groups")
+
+            for i in range(num_groups):
+                group_idxs = indices[i * group_size: (i + 1) * group_size]
+                eeg_group = eeg_data[group_idxs]
+                img_group = img_features[group_idxs]
+
+                eeg_tensor = torch.tensor(eeg_group).cuda()
+
+                if mode == 'mean':
+                    fused_eeg = eeg_tensor.mean(dim=0)
+                elif mode == 'max':
+                    fused_eeg, _ = eeg_tensor.max(dim=0)
+                else:
+                    raise ValueError(f"Unsupported fusion mode: {mode}")
+
+                # 归一化
+                mean = fused_eeg.mean(dim=-1, keepdim=True)
+                std = fused_eeg.std(dim=-1, keepdim=True) + 1e-6
+                fused_eeg = (fused_eeg - mean) / std
+
+                fused_eeg_list.append(fused_eeg.cpu().numpy())
+
+                # 图像：从当前组中随机选取一个
+                rand_idx = np.random.randint(0, group_size)
+                fused_img = img_group[rand_idx]
+                fused_img_list.append(fused_img)
+
+        # 添加检查和提示
+        if len(fused_eeg_list) == 0:
+            raise RuntimeError(
+                "No valid EEG groups were formed. Possible reasons:\n"
+                "- All classes have fewer than group_size samples\n"
+                "- Input labels might be wrong\n"
+                "- group_size is too large\n"
+                "🛠 Try lowering group_size or check label distribution."
+            )
+
+        fused_eeg_array = np.stack(fused_eeg_list)  # [num_samples, 1, 126, 100]
+        fused_img_array = np.stack(fused_img_list)  # [num_samples, feature_dim]
+        return fused_eeg_array, fused_img_array
+
     def update_lr(self, optimizer, lr):
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
@@ -283,8 +448,11 @@ class IE():
         self.Proj_img.apply(weights_init_normal)
 
         # train_eeg, _, test_eeg, test_label = self.get_eeg_data()
-        train_eeg, test_label = self.get_eeg_data()
-        train_img_feature, _ = self.get_image_data()
+        train_eeg, test_label = self.get_eeg_data(time_len=self.time_len)
+        train_img_feature, train_labels = self.get_image_data()
+        # train_eeg, train_img_feature = self.fuse_by_class_random_sampling(train_eeg, train_img_feature, train_labels, group_size=10, mode='mean')
+        train_eeg, train_img_feature = self.super_trial_augmentation(train_eeg, train_img_feature, train_labels, group_size=500, seed=2023)
+
         # test_center = np.load(self.test_center_path + 'center_' + self.args.dnn + '.npy', allow_pickle=True)
 
         # shuffle the training data
@@ -301,12 +469,12 @@ class IE():
 
         #切分数据集为train, val, test
         test_eeg = torch.from_numpy(train_eeg[:40])
-        val_eeg = torch.from_numpy(train_eeg[-740:])
-        train_eeg = torch.from_numpy(train_eeg[40:-740])
+        val_eeg = torch.from_numpy(train_eeg[-200:])
+        train_eeg = torch.from_numpy(train_eeg[40:-200])
 
         test_image = torch.from_numpy(train_img_feature[:40])
-        val_image = torch.from_numpy(train_img_feature[-740:])
-        train_image = torch.from_numpy(train_img_feature[40:-740])
+        val_image = torch.from_numpy(train_img_feature[-200:])
+        train_image = torch.from_numpy(train_img_feature[40:-200])
 
         # val_eeg = torch.from_numpy(train_eeg[:740])
         # val_image = torch.from_numpy(train_img_feature[:740])

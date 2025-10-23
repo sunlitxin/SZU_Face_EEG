@@ -1,164 +1,110 @@
-import torch
-import math
-
-from torch.nn.functional import linear, normalize
+import torch  # 导入 PyTorch 库
+import torch.nn as nn  # 导入 PyTorch 的神经网络模块，并简写为 nn
 
 
-class XYLoss(torch.nn.Module):
-    def __init__(self,
-                 num_class,
-                 embedding_size,
-                 s,
-                 m2, # for arcface
-                 m3, # for XYface
-                 t,
-                 errsum,
-                 interclass_filtering_threshold=0):
-        super().__init__()
-        self.num_class = num_class
-        self.embedding_size = embedding_size
-        self.s = s
-        self.m2 = m2
-        self.m3 = m3
-        self.interclass_filtering_threshold = interclass_filtering_threshold
+class SupConLoss(nn.Module):  # 定义一个名为 SupConLoss 的类，继承自 nn.Module
+    """Supervised Contrastive Learning: https://arxiv.org/pdf/2004.11362.pdf.
+    It also supports the unsupervised contrastive loss in SimCLR"""
 
-        # For ArcFace
-        self.cos_m = math.cos(self.m2)
-        self.sin_m = math.sin(self.m2)
-        self.theta = math.cos(math.pi - self.m2)
-        self.sinmm = math.sin(math.pi - self.m2) * self.m2
+    def __init__(
+        self, temperature=0.07, contrast_mode="all", base_temperature=0.07
+    ):  # 初始化方法，定义超参数
+        super(SupConLoss, self).__init__()  # 调用父类的初始化方法
+        self.temperature = temperature  # 初始化温度参数
+        self.contrast_mode = contrast_mode  # 初始化对比模式（默认是 'all'）
+        self.base_temperature = base_temperature  # 初始化基础温度参数
 
-        # For XYLoss
-        self.cos_m_ = math.cos(self.m3)
-        self.sin_m_ = math.sin(self.m3)
-        self.theta_ = math.cos(- self.m3)
-        self.sinmm_ = math.sin( - self.m3) * self.m3
+    def forward(self, features, labels=None, mask=None):  # 前向传播方法，用于计算损失
+        """Compute loss for model. If both `labels` and `mask` are None,
+        it degenerates to SimCLR unsupervised loss:
+        https://arxiv.org/pdf/2002.05709.pdf
 
-        self.easy_margin = False
-        self.weight_activated = torch.nn.Parameter(torch.normal(0, 0.01, (self.num_class, self.embedding_size)))
-        self.fp16 = True
-        self.t = t
-        self.m_smooth = 0
-        self.clear_rio = 1.0 - errsum  #(1-reesum-φ)^2 * cos(θ) noise决定了φ的上限
-        self.margin_ada = True
-    def forward(self, logits, labels):
-        index_positive = torch.where(labels != -1)[0]
+        Args:
+            features: hidden vector of shape [bsz, n_views, ...].
+            labels: ground truth of shape [bsz].
+            mask: contrastive mask of shape [bsz, bsz], mask_{i,j}=1 if sample j
+                has the same class as sample i. Can be asymmetric.
+        Returns:
+            A loss scalar.
+        """
+        device = features.device  # 获取设备信息
 
-        with torch.cuda.amp.autocast(self.fp16):
-            norm_embeddings = normalize(logits)
-            norm_weight_activated = normalize(self.weight_activated)
-            logits = linear(norm_embeddings, norm_weight_activated)
-        if self.fp16:
-            logits = logits.float()
-        logits = logits.clamp(-1, 1)
+        if len(features.shape) < 3:  # 检查输入特征的维度，如果小于 3 则抛出错误
+            raise ValueError(
+                "`features` needs to be [bsz, n_views, ...], at least 3 dimensions are required"
+            )
+        if len(features.shape) > 3:  # 如果特征维度大于 3，则调整形状
+            features = features.view(
+                features.shape[0], features.shape[1], -1
+            )  # 将特征调整为 [batch_size, n_views, -1]
 
-        if self.interclass_filtering_threshold > 0:
-            with torch.no_grad():
-                dirty = logits > self.interclass_filtering_threshold
-                dirty = dirty.float()
-                mask = torch.ones([index_positive.size(0), logits.size(1)], device=logits.device)
-                mask.scatter_(1, labels[index_positive], 0)
-                dirty[index_positive] *= mask
-                tensor_mul = 1 - dirty
-            logits = tensor_mul * logits
+        batch_size = features.shape[0]  # 获取批次大小
+        if (
+            labels is not None and mask is not None
+        ):  # 如果同时传入了标签和掩码，则抛出错误
+            raise ValueError("Cannot define both `labels` and `mask`")
+        elif (
+            labels is None and mask is None
+        ):  # 如果标签和掩码都未传入，则使用对角矩阵作为掩码
+            mask = torch.eye(batch_size, dtype=torch.float32).to(device)
+        elif labels is not None:  # 如果传入了标签，则生成掩码
+            labels = labels.contiguous().view(-1, 1)  # 将标签调整为列向量
+            if labels.shape[0] != batch_size:  # 如果标签数量与特征数量不匹配，抛出错误
+                raise ValueError("Num of labels does not match num of features")
+            mask = (
+                torch.eq(labels, labels.T).float().to(device)
+            )  # 生成掩码：如果标签相同，掩码值为1
+        else:  # 如果传入了掩码，则直接使用
+            mask = mask.float().to(device)
 
-        target_logit = logits[index_positive, labels[index_positive].view(-1)]
-        if self.margin_ada:
-            # self.m2 = (1 - self.m_smooth) * self.m2
-            self.m3 = (1 - self.m_smooth/self.clear_rio) * self.m3
+        contrast_count = features.shape[1]  # 获取对比样本的数量
+        contrast_feature = torch.cat(
+            torch.unbind(features, dim=1), dim=0
+        )  # 将特征在第二个维度展开并拼接
 
-            # # For ArcFace
-            # self.cos_m = math.cos(self.m2)
-            # self.sin_m = math.sin(self.m2)
-            # self.theta = math.cos(math.pi - self.m2)
-            # self.sinmm = math.sin(math.pi - self.m2) * self.m2
+        if self.contrast_mode == "one":  # 如果对比模式是 'one'
+            anchor_feature = features[:, 0]  # 只取第一个视角作为锚点特征
+            anchor_count = 1  # 锚点数量为1
+        elif self.contrast_mode == "all":  # 如果对比模式是 'all'
+            anchor_feature = contrast_feature  # 所有特征都作为锚点
+            anchor_count = contrast_count  # 锚点数量为对比数量
+        else:  # 如果对比模式未知，则抛出错误
+            raise ValueError("Unknown mode: {}".format(self.contrast_mode))
 
-            # For XYLoss
-            self.cos_m_ = math.cos(self.m3)
-            self.sin_m_ = math.sin(self.m3)
-            self.theta_ = math.cos(- self.m3)
-            self.sinmm_ = math.sin(- self.m3) * self.m3
+        # compute logits
+        anchor_dot_contrast = torch.div(  # 计算锚点特征与对比特征的点积，并除以温度参数
+            torch.matmul(anchor_feature, contrast_feature.T), self.temperature
+        )
+        # for numerical stability
+        logits_max, _ = torch.max(
+            anchor_dot_contrast, dim=1, keepdim=True
+        )  # 为了数值稳定性，减去每行的最大值
+        logits = anchor_dot_contrast - logits_max.detach()  # 更新 logits
 
-        sin_theta = torch.sqrt(1.0 - torch.pow(target_logit, 2))
-        cos_theta_m = target_logit * self.cos_m - sin_theta * self.sin_m  # cos(target+margin)
-        cos_theta_m_ = target_logit * self.cos_m_ - sin_theta * self.sin_m_  # cos(target+margin)
+        # tile mask
+        mask = mask.repeat(anchor_count, contrast_count)  # 扩展掩码
+        # mask-out self-contrast cases
+        logits_mask = torch.scatter(  # 创建 logits 掩码，防止自我对比
+            torch.ones_like(mask),
+            1,
+            torch.arange(batch_size * anchor_count).view(-1, 1).to(device),
+            0,
+        )
+        mask = mask * logits_mask  # 更新掩码
 
-        if self.easy_margin:
-            final_target_logit = torch.where(
-                target_logit > 0, cos_theta_m, target_logit)
-        else:
-            final_target_logit = torch.where(
-                target_logit > self.theta, cos_theta_m, target_logit - self.sinmm)
+        # compute log_prob
+        exp_logits = torch.exp(logits) * logits_mask  # 计算指数 logits 并应用掩码
+        # log_prob = logits - torch.log(exp_logits.sum(1, keepdim=True))  # 计算对数概率
+        log_prob = logits - torch.log(exp_logits.sum(1, keepdim=True) + 1e-6)
+        # compute mean of log-likelihood over positive
+        mean_log_prob_pos = (mask * log_prob).sum(1) / mask.sum(
+            1
+        )  # 计算对数似然在正样本上的均值
 
-            final_target_logit_ = torch.where(
-                target_logit <= self.cos_m_, cos_theta_m_, target_logit + self.sinmm_)
-        mask_hard = logits > final_target_logit.unsqueeze(1)
-        mask_noise = logits > final_target_logit_.unsqueeze(1)
+        # loss
+        loss = (
+            -(self.temperature / self.base_temperature) * mean_log_prob_pos
+        )  # 计算损失
+        loss = loss.view(anchor_count, batch_size).mean()  # 计算损失均值
 
-        hard_example = logits[mask_hard] # hard+noise
-        noise_example = logits[mask_noise]
-
-        #Recode numbers
-        #num_all = 10974976 #ms1mv2 128*85742
-
-        #num_all = self.num_class * logits.shape[0]
-        num_all = 2900    #ms_celeb_1m
-        easy_num = num_all - hard_example.size(0)
-        noise_num = noise_example.size(0)
-
-
-
-        # noise
-        self.m_smooth = torch.div(easy_num, num_all) * 0.01 + (1 - 0.01) * self.m_smooth
-
-        # hard
-        logits[mask_hard] = hard_example * (self.t + 1)  #origin
-
-        gamma = 2
-
-        logits[mask_noise] = (noise_example * (1 - self.m_smooth/self.clear_rio) ** gamma).clamp_min_(1e-30)
-
-
-
-        # target(theta+m)
-        logits[index_positive, labels[index_positive].view(-1)] = final_target_logit
-
-
-
-        logits = logits * self.s
-
-        return logits
-
-class ArcFace(torch.nn.Module):
-    """ ArcFace (https://arxiv.org/pdf/1801.07698v1.pdf):
-    """
-    def __init__(self, s=64.0, margin=0.5):
-        super(ArcFace, self).__init__()
-        self.scale = s
-        self.cos_m = math.cos(margin)
-        self.sin_m = math.sin(margin)
-        self.theta = math.cos(math.pi - margin)
-        self.sinmm = math.sin(math.pi - margin) * margin
-        self.easy_margin = False
-
-
-    def forward(self, logits: torch.Tensor, labels: torch.Tensor):
-        index = torch.where(labels != -1)[0]
-        target_logit = logits[index, labels[index].view(-1)]
-
-        sin_theta = torch.sqrt(1.0 - torch.pow(target_logit, 2))
-        cos_theta_m = target_logit * self.cos_m - sin_theta * self.sin_m  # cos(target+margin)
-
-
-
-        if self.easy_margin:
-            final_target_logit = torch.where(
-                target_logit > 0, cos_theta_m, target_logit)
-        else:
-            final_target_logit = torch.where(
-                target_logit > self.theta, cos_theta_m, target_logit - self.sinmm)
-
-
-        logits[index, labels[index].view(-1)] = final_target_logit
-        logits = logits * self.scale
-        return logits
+        return loss  # 返回损失值
